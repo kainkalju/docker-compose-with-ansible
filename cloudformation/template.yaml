@@ -1,0 +1,268 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  EC2 instance (Ubuntu 24.04 LTS, t4g.small ARM64) that self-configures at boot
+  via ansible-pull. Applies docker, docker-syslog, node-exporter, and redis-replica roles.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t4g.small
+    Description: EC2 instance type (Graviton ARM64)
+
+  KeyPairName:
+    Type: String
+    Default: ""
+    Description: (Optional) EC2 Key Pair for SSH access. Leave empty to use SSM Session Manager only.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC where the instance will be launched
+
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet with internet access (required for ansible-pull)
+
+  AdminCidr:
+    Type: String
+    Default: "0.0.0.0/0"
+    Description: CIDR allowed for SSH access (port 22). Restrict to your IP for security.
+
+  GitRepoUrl:
+    Type: String
+    Description: HTTPS URL of the git repository (e.g. https://github.com/user/repo.git)
+
+  AnsibleBranch:
+    Type: String
+    Default: main
+    Description: Git branch to pull and apply
+
+  Environment:
+    Type: String
+    Default: test
+    AllowedValues: [test, prod]
+    Description: Environment tag
+
+Conditions:
+  HasKeyPair: !Not [!Equals [!Ref KeyPairName, ""]]
+
+Mappings:
+  # Ubuntu 24.04 LTS ARM64 AMI resolved dynamically via SSM public parameters.
+  # The SSM path below is region-independent — CloudFormation resolves it at deploy time.
+  # No mapping needed; see AmiId parameter resolution in EC2Instance resource.
+
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # Security Group
+  # ---------------------------------------------------------------------------
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for docker-redis EC2 instance
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: SSH
+          IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref AdminCidr
+        - Description: Prometheus Node Exporter
+          IpProtocol: tcp
+          FromPort: 9100
+          ToPort: 9100
+          CidrIp: !Select [0, !Cidr [!GetAtt VpcCidrLookup.VpcCidr, 1, 8]]
+        - Description: Redis
+          IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          CidrIp: !Select [0, !Cidr [!GetAtt VpcCidrLookup.VpcCidr, 1, 8]]
+        - Description: Redis Sentinel
+          IpProtocol: tcp
+          FromPort: 26379
+          ToPort: 26379
+          CidrIp: !Select [0, !Cidr [!GetAtt VpcCidrLookup.VpcCidr, 1, 8]]
+      SecurityGroupEgress:
+        - Description: Allow all outbound (required for apt, git, docker pulls)
+          IpProtocol: "-1"
+          CidrIp: "0.0.0.0/0"
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-sg"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---------------------------------------------------------------------------
+  # IAM Role and Instance Profile
+  # ---------------------------------------------------------------------------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-instance-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Enables AWS Systems Manager Session Manager (no SSH/bastion needed)
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${AWS::StackName}-instance-profile"
+      Roles:
+        - !Ref InstanceRole
+
+  # ---------------------------------------------------------------------------
+  # EC2 Instance
+  # ---------------------------------------------------------------------------
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      # Ubuntu 24.04 LTS ARM64 — resolved dynamically from Canonical's SSM public path
+      ImageId: !Sub "{{resolve:ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp2/ami-id}}"
+      InstanceType: !Ref InstanceType
+      KeyName: !If [HasKeyPair, !Ref KeyPairName, !Ref "AWS::NoValue"]
+      IamInstanceProfile: !Ref InstanceProfile
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: "0"
+          GroupSet:
+            - !Ref InstanceSecurityGroup
+          SubnetId: !Ref SubnetId
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          exec > >(tee /var/log/user-data.log | logger -t user-data -s 2>/dev/console) 2>&1
+
+          echo "=== Starting bootstrap: $(date) ==="
+
+          # Update and install dependencies
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -y
+          apt-get install -y --no-install-recommends \
+            ansible \
+            git \
+            python3-pip
+
+          echo "=== Running ansible-pull from ${GitRepoUrl} (branch: ${AnsibleBranch}) ==="
+
+          # ansible-pull: clone repo and run local-playbook.yml against localhost
+          ansible-pull \
+            --url "${GitRepoUrl}" \
+            --checkout "${AnsibleBranch}" \
+            --inventory "localhost," \
+            --connection local \
+            local-playbook.yml
+
+          echo "=== Bootstrap complete: $(date) ==="
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-instance"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---------------------------------------------------------------------------
+  # Custom resource to look up VPC CIDR (used for internal security group rules)
+  # ---------------------------------------------------------------------------
+  VpcCidrLookupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DescribeVpcs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeVpcs
+                Resource: "*"
+
+  VpcCidrLookupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt VpcCidrLookupRole.Arn
+      Timeout: 30
+      Code:
+        ZipFile: |
+          import boto3, json
+          import urllib.request
+
+          def send(event, context, status, data={}, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason,
+                  "PhysicalResourceId": event.get("PhysicalResourceId", "vpc-cidr-lookup"),
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data,
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": ""})
+              urllib.request.urlopen(req)
+
+          def handler(event, context):
+              try:
+                  if event["RequestType"] == "Delete":
+                      return send(event, context, "SUCCESS")
+                  vpc_id = event["ResourceProperties"]["VpcId"]
+                  ec2 = boto3.client("ec2")
+                  resp = ec2.describe_vpcs(VpcIds=[vpc_id])
+                  cidr = resp["Vpcs"][0]["CidrBlock"]
+                  send(event, context, "SUCCESS", {"VpcCidr": cidr})
+              except Exception as e:
+                  send(event, context, "FAILED", reason=str(e))
+
+  VpcCidrLookup:
+    Type: Custom::VpcCidrLookup
+    Properties:
+      ServiceToken: !GetAtt VpcCidrLookupFunction.Arn
+      VpcId: !Ref VpcId
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+Outputs:
+  InstanceId:
+    Description: EC2 Instance ID
+    Value: !Ref EC2Instance
+
+  PublicIp:
+    Description: Public IP address of the instance
+    Value: !GetAtt EC2Instance.PublicIp
+
+  PrivateIp:
+    Description: Private IP address of the instance
+    Value: !GetAtt EC2Instance.PrivateIp
+
+  SsmSessionCommand:
+    Description: AWS CLI command to open an SSM Session Manager shell
+    Value: !Sub "aws ssm start-session --target ${EC2Instance} --region ${AWS::Region}"
+
+  BootstrapLog:
+    Description: Command to tail the cloud-init bootstrap log via SSM
+    Value: !Sub "aws ssm start-session --target ${EC2Instance} --region ${AWS::Region} --document-name AWS-StartInteractiveCommand --parameters command='tail -f /var/log/user-data.log'"

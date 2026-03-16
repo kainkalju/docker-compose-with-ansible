@@ -1,0 +1,9 @@
+---
+- hosts: localhost
+  connection: local
+  become: true
+  roles:
+    - docker
+    - docker-syslog
+    - node-exporter
+    - redis-replica
